@@ -153,6 +153,16 @@ $$
 | **5. Stacked Ensemble** | Outputs of Models 1–4 + base rates | Combines all experts based on past out-of-sample accuracy | Convex weighted average ($\sum w_m P^{(m)}$) via L-BFGS-B |
 | **6. Monte Carlo** | HMM transitions + daily return shocks | Separate forward simulation (not part of the vote) | 5,000 regime-switching Student-$t$ ($\nu=5$) price paths |
 
+
+## Why Multiple Models? & What Is the Actual Use?
+
+* **Why not just one model?** Financial data is noisy, and every model makes a different simplifying assumption (Markov assumes only the last state matters; HMM assumes macro regimes drive everything; Bayesian assumes linear effects; Boosting assumes tree splits). Combining simple models with complex ones protects against overfitting.
+* **What is this actually used for?** Probabilistic risk management—not a crystal ball.
+  * **Position sizing:** *55% Up* vs. *80% Up* tells you how much risk to take.
+  * **Knowing when to sit out:** High `up_sd` (uncertainty) or disagreement with the Monte Carlo check signals you should stay out of the trade.
+  * **Zero cheating:** Frozen bands, the causal Forward Algorithm (instead of Viterbi), and purged validation ensure no future data leaks into past predictions.
+
+
 ---
 
 ## Emergency Cheat Sheet (If You Blank Out Tomorrow)
