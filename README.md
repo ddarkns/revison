@@ -1,170 +1,42 @@
-# revison
+# News Sender — AWS Architecture & Viva Revision Notes
 
-# Probabilistic Forecasting Models — Final Revision Notes
-
-## 0. The Basics (Read This First)
-
-* **What are we predicting?** Whether a stock will end up **Up**, **Stable**, or **Down** 15 trading sessions from today. Instead of a hard yes/no, every model outputs probabilities over those 3 classes (e.g., *50% Up, 30% Stable, 20% Down*).
-* **Stock vs. Sector vs. Market:**
-  * **Stock:** One individual company (e.g., *Infosys*).
-  * **Sector:** Companies in the same industry (e.g., *IT sector* — Infosys, TCS, Wipro).
-  * **Market:** All stocks in our dataset combined (e.g., *all NSE large-cap stocks*).
-* **The Big Picture:** We ask **4 different experts** (Markov Chain, HMM, Bayesian HMC, Gradient Boosting) for their probability forecast, combine their votes with **1 combiner** (Stacked Ensemble), and run **1 independent sanity check** (Monte Carlo Simulator).
+## 1. End-to-End Architecture Summary
+Users access the **Next.js** frontend through an **Application Load Balancer (ALB)**, which routes API traffic (`/pipeline`, `/subscribe`, `/cron/*`) to stateless **FastAPI** containers running on **AWS ECS Fargate** (pulled from **Amazon ECR**). FastAPI stores scraped articles, AI summaries, and subscription timers in **Amazon RDS (PostgreSQL)**, while **Amazon EventBridge** periodically triggers `/cron/run-due` to scrape RSS feeds, summarize via OpenRouter, and deliver styled HTML digests over SMTP.
 
 ---
 
-## 1. Hierarchical Dirichlet-Smoothed Markov Chain
+## 2. AWS Services Breakdown (What They Do & Why We Chose Them)
 
-* **What is a Markov Chain?** A model that predicts the next state using *only* the current state—ignoring older history. (In class terms: conditioning on the current state $S_t$ d-separates the future from the past).
-* **What are the states?** The 3 discrete return classes for a single stock: **Up**, **Stable**, or **Down** (based on its trailing 15-session return).
-* **How do we go from one state to another?** By calculating **transition probabilities**—e.g., *"If Infosys was Up in the last 15 days, what is the probability it goes Up, Stable, or Down in the next 15 days?"*
-* **How we use it for stocks:** We chop each stock's history into non-overlapping 15-day blocks (e.g., `Up → Stable → Up → Down`) and count transitions. Because a single stock might not have enough examples of rare moves, we blend its counts with its **Sector** and the **Overall Market**.
-
-### The Math Explained
-Normally, you just divide: $\frac{\text{times stock went } s \to s'}{\text{total times stock was in } s}$. If a stock was only in state $s$ twice, that ratio is pure noise. So we use **3-level Hierarchical Dirichlet Shrinkage**:
-
-$$
-P_{\text{mkt}}(s' \mid s) = \frac{\sum_i C_i(s, s') + 1}{\sum_{i,k} C_i(s, k) + 3}
-$$
-
-$$
-P_{\text{sec}(i)}(s' \mid s) = \frac{\sum_{j \in \text{sec}(i)} C_j(s, s') + \alpha P_{\text{mkt}}(s' \mid s)}{\sum_{j \in \text{sec}(i), k} C_j(s, k) + \alpha}
-$$
-
-$$
-P_i(s' \mid s) = \frac{C_i(s, s') + \alpha P_{\text{sec}(i)}(s' \mid s)}{\sum_k C_i(s, k) + \alpha}
-$$
-
-* **What is $C_i(s, s')$?** Literally the count of how many times stock $i$ moved from state $s$ to state $s'$. The bottom $\sum_k C_i(s, k)$ is the total times it was in state $s$ and went *anywhere*.
-* **Why $+1$ on top and $+3$ on the bottom (Step 1: Market)?** If a transition happened $0$ times, predicting $0\%$ breaks log-loss ($\log(0) = -\infty$). So we add **1 fake example of each of the 3 states** (`Up`, `Stable`, `Down`): $+1$ to the specific state on top, and $+3$ ($1+1+1$) to the total on the bottom so probabilities still sum to 1. (This is **Laplace smoothing**).
-* **Why $+\alpha P_{\text{mkt}}$ and $+\alpha$ (Steps 2 & 3: Sector & Stock)?** Suppose $\alpha = 50$ and the market goes `Up → Down` $20\%$ of the time ($P_{\text{mkt}} = 0.20$). We add **50 fake transitions** to the sector ($50 \times 0.20 = 10$ on top, $50$ on the bottom).
-  * If a stock/sector has **500 real counts**, 50 fake ones barely matter—it trusts its own data.
-  * If it only has **5 real counts**, the 50 fake ones dominate and safely pull it toward the sector/market average.
-  * $\alpha \in \{10, 50, 250\}$ is chosen on the validation set.
+| AWS Service | Role in News Sender | Why We Chose It Over Alternatives |
+| :--- | :--- | :--- |
+| **Amazon ECR** *(Elastic Container Registry)* | Stores and versions our two Docker images (`news_sender-backend` and `news_sender-frontend`) privately inside AWS so ECS Fargate can pull them securely via IAM roles. | **Over Docker Hub in production:** Avoids external registry pull-rate limits, keeps images private within the same AWS region for faster container startup, and authenticates automatically via IAM without storing registry passwords in tasks. |
+| **Amazon ECS + AWS Fargate** | **ECS** orchestrates our two services (FastAPI backend on port `8000` and Next.js frontend on port `3000`) and restarts failed tasks automatically; **Fargate** provides serverless compute so containers run without provisioning EC2 servers. | **Over Amazon EKS (Kubernetes) & raw EC2:** Avoids EKS's ~$73/month baseline control-plane fee and YAML/cluster overhead, while removing OS patching and server capacity management required on raw EC2 instances. |
+| **Application Load Balancer (ALB)** | Acts as the single public entry point (`http://<ALB-DNS>`), performing path-based routing (sending `/pipeline`, `/subscribe`, and `/cron/*` to the FastAPI target group and `/` to the Next.js target group) and running `/health` checks. | **Over exposing container IPs directly:** Gives both frontend and backend a unified DNS endpoint behind one security perimeter, handles health checks seamlessly during container replacements, and supports HTTPS/TLS termination cleanly. |
+| **Amazon RDS (PostgreSQL)** | Managed relational database persisting scraped articles (preventing duplicate URL scraping), AI summaries, daily digests, and active user subscriptions with `next_run_at` schedules. | **Over SQLite or self-hosted Postgres in a container:** Fargate containers have ephemeral storage—data inside a container is wiped whenever a task restarts or redeploys. RDS decouples state from compute with automated backups and private VPC security. |
+| **Amazon EventBridge** | Cloud-native cron scheduler that sends periodic `POST /cron/run-due` requests through the ALB via an API Destination to trigger due email digests automatically. | **Over in-process Python schedulers (like APScheduler/Celery):** Keeps our FastAPI container completely stateless and horizontally scalable—if multiple Fargate tasks run or a task restarts, EventBridge fires once centrally without duplicate emails or missed jobs. |
+| **Amazon CloudWatch & IAM** | **CloudWatch** captures stdout/stderr logs (`[SUCCESS] HTML Email sent...`) and container CPU/memory metrics; **IAM** enforces least-privilege permissions for ECR image pulls and task execution. | **Over manual SSH/log inspection:** Because Fargate has no underlying host to SSH into, CloudWatch provides centralized real-time debugging, while IAM roles avoid hardcoding AWS access keys inside application code. |
 
 ---
 
-## 2. Causal Gaussian Market Regime HMM
+## 3. Why AWS ECS Fargate Instead of Kubernetes (Amazon EKS)?
 
-* **What is an HMM (Hidden Markov Model)?** A Markov chain where you **cannot directly see the states**—you only see noisy clues (observations) generated by those hidden states.
-* **How is it different from a normal Markov Chain?**
-  * **Markov Chain:** States are **visible** (we can literally see if Infosys went Up or Down).
-  * **HMM:** States are **hidden** (the market doesn't wear a badge saying *"I am in a Bearish regime today"*—we have to infer the hidden mood from market indicators).
-* **What are the states?** 3 hidden overall market regimes: **Bullish**, **Bearish/Sideways**, and **Volatile** (high volatility/crisis). If a window is unstable, it falls back to $K=2$ (*Calm/Volatile*) or $K=1$ (*Neutral*).
-* **How we use it for stocks:** First, it figures out the probability of each hidden market mood today *without peeking into the future*. Then, it checks how each individual stock historically performs during each mood and takes a weighted average.
+If asked why we did not use Kubernetes:
 
-### The Math Explained
-To avoid peeking into the future, we use the **Forward Algorithm** (not Viterbi, because Viterbi looks at the entire future sequence to label past states):
+* **No Control-Plane Fee vs. ~$73/Month Baseline:** Amazon EKS charges **$0.10 per cluster per hour (~$73/month)** just to run the Kubernetes control plane before any worker containers start (and up to **$0.60/hour, or ~$438/month**, under extended support), whereas ECS Fargate has **no control-plane fee** and bills strictly per second for the vCPU and memory our two containers use.
+* **Right-Sized for a 2-Service Stateless App:** Our system has two stateless web containers (Next.js and FastAPI) backed by managed RDS and triggered by EventBridge. Kubernetes is built for large multi-team microservice fleets needing custom service meshes or multi-cloud portability—using it here adds unnecessary YAML manifests, ingress controllers, and cluster version upgrades without functional benefit.
+* **True Serverless Container Operations:** With ECS Fargate, AWS manages host patching, scaling, and container orchestration natively alongside ALB target groups and CloudWatch logs, without maintaining EC2 worker node groups.
+* **Clean Future Migration Path:** Both services are already packaged as standard Docker/OCI images in ECR, so migrating to EKS later would require zero application code changes—only Kubernetes deployment manifests if the system ever grew into dozens of microservices.
 
-$$
-\boldsymbol{\alpha}_t \propto (\boldsymbol{\alpha}_{t-1} \mathbf{A}) \odot \mathbf{b}(\mathbf{x}^{\text{HMM}}_t)
-$$
-
-$$
-\text{Forecast} = \sum_{k=1}^K \pi_{t,k} P(y_i = c \mid R = k)
-$$
-
-* **$\boldsymbol{\alpha}_{t-1} \mathbf{A}$ (Prior guess):** Takes yesterday's regime probabilities ($\boldsymbol{\alpha}_{t-1}$) and multiplies by the transition matrix $\mathbf{A}$ to guess today's mood *before* seeing today's numbers.
-* **$\odot \, \mathbf{b}(\mathbf{x}^{\text{HMM}}_t)$ (Likelihood update):** Multiplies by how likely today's actual market indicators are under each regime's Gaussian bell curve. (Works just like Bayes' rule: $\text{Posterior} \propto \text{Prior} \times \text{Likelihood}$).
-* **Final Forecast:** Normalizing $\boldsymbol{\alpha}_t$ gives $\pi_{t,k} = P(R_t = k \mid \mathbf{x}_{1:t})$. We multiply each regime's probability by how stock $i$ behaves in that regime—$P(y_i = c \mid R = k)$, smoothed toward the market average with pseudo-count $k_0 \in \{30, 150, 600\}$—and sum them up.
+> **One-Sentence Viva Answer:**
+> *"We chose AWS ECS Fargate over Kubernetes (EKS) because our architecture is a focused two-service stateless web app with managed RDS and EventBridge scheduling—Fargate gives us serverless container orchestration with native ALB and IAM integration while avoiding EKS's ~$73/month fixed control-plane cost and cluster maintenance overhead."*
 
 ---
 
-## 3. Bayesian Multinomial Regression via HMC
+## 4. Common Viva Follow-Up Questions
 
-* **What is Bayesian Regression + Monte Carlo (HMC)?**
-  * **Multinomial (Softmax) Regression:** A linear equation that takes 22 stock features (momentum, volatility, etc.), multiplies them by weights, and outputs 3 probabilities (`Up`, `Stable`, `Down`).
-  * **Monte Carlo / HMC (Hamiltonian Monte Carlo):** A smart random-sampling method. Instead of finding just *one* "best" set of weights, it samples **150 plausible sets of weights** from the posterior distribution.
-* **How is it different from Markov Chain and HMM?**
-  * Markov Chain and HMM look at **time-series states** (past states or market moods).
-  * Bayesian HMC looks at **22 technical indicators** for the stock and explicitly measures **how uncertain** the prediction is.
-* **How we use it for stocks:** We feed in 22 standardized indicators, run the linear formula across all 150 sampled weight sets, and average the probabilities. The spread (standard deviation) of the 150 `Up` predictions is saved as `up_sd` so we know when the model is unsure.
-
-### The Math Explained
-We put Gaussian priors on the weights $\mathbf{v}$: $w_{\text{slope}} \sim \mathcal{N}(0, \tau^2)$ and $w_{\text{intercept}} \sim \mathcal{N}(0, 3.0^2)$.
-* **What $\tau \in \{0.05, 0.25, 1.0\}$ does:** Acts like a leash. A tiny $\tau$ pulls all feature weights toward $0$, shrinking the model back to simple historical class averages so it doesn't overfit.
-* **Why HMC instead of basic math?** Because the 22 indicators are correlated, computing the exact Bayesian posterior integral is impossible, and basic random guessing gets stuck. So we:
-  1. Find the peak of the posterior ($\mathbf{v}^*$) using Newton-Raphson.
-  2. **Whiten the space** ($\mathbf{v} = \mathbf{v}^* + \mathbf{L}_c \mathbf{z}$ using the inverse Hessian's Cholesky factor) to turn the narrow, curved probability valley into a smooth round bowl.
-  3. Run **HMC** (400 iterations, 6 leapfrog steps, $\epsilon = 0.3$), drop the first 20% as burn-in, and keep **150 weight samples** to average.
-
----
-
-## 4. Regularized Gradient Boosting Classifier
-
-* **What is Gradient Boosting?** A machine learning model that builds a sequence of small "if-then" decision trees (`HistGradientBoostingClassifier`). Each new tree focuses specifically on fixing the mistakes made by the previous trees.
-* **How is it different from Bayesian HMC?**
-  * **Bayesian HMC** is **linear**—it assumes each indicator pushes the probability up or down in a straight line.
-  * **Gradient Boosting** is **non-linear**—trees can learn complex combinations like *"if momentum is high AND volatility is low, then Up."*
-* **How we use it for stocks:** We train shallow trees on momentum, volatility, and market breadth. Because financial data is noisy and trees easily overfit, we add strict limits and stop early if adding trees stops beating basic historical averages.
-
-### The Math Explained
-It builds an additive model one tree at a time:
-
-$$
-F_k(\mathbf{x}) = F_{k-1}(\mathbf{x}) + \eta \cdot h_k(\mathbf{x})
-$$
-
-* **$h_k(\mathbf{x})$:** The $k$-th small decision tree trained on the errors (gradients of log-loss) of the previous trees.
-* **Anti-overfitting settings:** Shallow trees (`max_depth=3`, `min_samples_leaf=40`), slow learning rate ($\eta = 0.05$), L2 regularization ($5.0$), and **stride $= 3$** (uses every 3rd training row so overlapping 15-day labels don't fool the model).
-* **Early stopping ($k^* \in \{0, \dots, 120\}$):** Checks validation log-loss after every tree. If even 1 tree is worse than guessing the historical base rates, it picks $k^* = 0$ and falls back to base rates.
-
----
-
-## 5. Stacked Ensemble — *The Combiner*
-
-* **What is a Stacked Ensemble?** A meta-model that takes the probability forecasts from all 4 models above—plus the simple historical base rate—and combines them into one weighted average.
-* **How is it different from the 4 base models?** It does not look at stock prices or indicators directly. It only looks at **how accurate the 4 models were in the past** and gives better models a bigger vote.
-* **How we use it for stocks:** Produces our final, calibrated 3-class probability forecast for every stock.
-
-### The Math Explained
-It forms a **convex opinion pool** (all weights are $\ge 0$ and sum to $1$):
-
-$$
-\mathbf{P}^{\text{ens}}_{i,t} = \sum_{m=1}^{4} w_m \mathbf{P}_{i,t}^{(m)} + w_5 \mathbf{P}_{\text{base}}, \quad w_m \ge 0, \; \sum_{m=1}^{5} w_m = 1
-$$
-
-* **How weights are learned:** We write $\mathbf{w} = \text{softmax}(\boldsymbol{\theta})$ so the weights always stay positive and sum to $1$. Then we use an optimizer (**L-BFGS-B**) to minimize L2-regularized log-loss strictly on *past out-of-sample* forecasts after a 100-session warmup. Missing model outputs are filled with the mean of the available models.
-
----
-
-## 6. Monte Carlo Simulator — *The Independent Sanity Check*
-
-* **What is a Monte Carlo Simulator?** A method that estimates probabilities by running thousands of random simulations of the future and counting how often each outcome happens.
-* **How is it different from HMC and HMM?**
-  * **HMC** uses Monte Carlo sampling to sample *model weights* inside Model 3.
-  * **HMM** uses a formula (Forward Algorithm) to infer *today's* hidden regime.
-  * **Monte Carlo Simulator** runs completely separately on the per-stock page to simulate **5,000 random 15-day future price paths** and cross-check the ensemble's answer.
-* **How we use it for stocks:** Starting from today's price, for each of the 5,000 simulated paths, it steps forward 15 days:
-  1. Uses the HMM transition matrix $\mathbf{A}$ to randomly decide if the market stays in the current regime or switches.
-  2. Draws a random daily return from a **Student-$t$ distribution ($\nu = 5$)** matched to that regime. (Student-$t$ has "fat tails," meaning it allows for realistic sudden crashes/spikes that a normal bell curve misses).
-  3. After 15 days, counts what fraction of the 5,000 paths ended up in **Up**, **Stable**, and **Down**.
-
----
-
-## Quick Comparison Table
-
-| Model | What it looks at | How it's different | Core Math |
-| :--- | :--- | :--- | :--- |
-| **1. Markov Chain** | Stock's own recent state (`Up`/`Stable`/`Down`) | Visible states; simple state-to-state counting | Transition counts + 3-level Dirichlet shrinkage ($\alpha$) |
-| **2. HMM** | Overall market indicators | **Hidden** market moods; uses Forward Algorithm (no peeking) | Gaussian emissions + causal forward filter ($\boldsymbol{\alpha}_t$) |
-| **3. Bayesian HMC** | 22 technical indicators | Linear feature model + outputs **uncertainty** (`up_sd`) | Softmax + Gaussian priors ($\tau$) + 150 HMC weight samples |
-| **4. Gradient Boosting** | Momentum, volatility, breadth | **Non-linear** "if-then" trees; stops early if overfitting | Additive shallow trees ($F_k = F_{k-1} + \eta h_k$) + early stopping |
-| **5. Stacked Ensemble** | Outputs of Models 1–4 + base rates | Combines all experts based on past out-of-sample accuracy | Convex weighted average ($\sum w_m P^{(m)}$) via L-BFGS-B |
-| **6. Monte Carlo** | HMM transitions + daily return shocks | Separate forward simulation (not part of the vote) | 5,000 regime-switching Student-$t$ ($\nu=5$) price paths |
-
-
-## Why Multiple Models? & What Is the Actual Use?
-
-* **Why not just one model?** Financial data is noisy, and every model makes a different simplifying assumption (Markov assumes only the last state matters; HMM assumes macro regimes drive everything; Bayesian assumes linear effects; Boosting assumes tree splits). Combining simple models with complex ones protects against overfitting.
-* **What is this actually used for?** Probabilistic risk management—not a crystal ball.
-  * **Position sizing:** *55% Up* vs. *80% Up* tells you how much risk to take.
-  * **Knowing when to sit out:** High `up_sd` (uncertainty) or disagreement with the Monte Carlo check signals you should stay out of the trade.
-  * **Zero cheating:** Frozen bands, the causal Forward Algorithm (instead of Viterbi), and purged validation ensure no future data leaks into past predictions.
-
-
----
-
-## Emergency Cheat Sheet (If You Blank Out Tomorrow)
-
-> *"We built four different base models because each one captures a different signal: a **Markov Chain** for visible stock-level state transitions smoothed with sector and market data, an **HMM** using the causal Forward Algorithm to infer hidden market moods without peeking ahead, a **Bayesian linear model** that uses HMC sampling to measure uncertainty, and **Gradient Boosting** for non-linear feature interactions. Then our **Stacked Ensemble** combines their votes based on past out-of-sample accuracy, and a **5,000-path Monte Carlo simulation** acts as an independent sanity check."*
+* **Why split compute (Fargate) from storage (RDS)?**
+  Containers on Fargate are stateless and ephemeral. Keeping articles, summaries, and subscription schedules in Amazon RDS ensures we can redeploy new backend images or scale tasks without losing user subscriptions or scraped history.
+* **Why use EventBridge instead of a Python background loop or cron inside FastAPI?**
+  An internal timer stops if the container crashes and sends duplicate emails if multiple backend tasks run behind the load balancer. EventBridge decouples scheduling from compute, invoking `/cron/run-due` reliably as a single external trigger.
+* **Why pass `NEXT_PUBLIC_API_URL` at Docker build time for the frontend?**
+  Next.js compiles client-side `NEXT_PUBLIC_*` variables directly into the static JavaScript bundle during `npm run build`, so we pass the ALB DNS URL as a Docker `--build-arg` before pushing the frontend image to ECR so the browser sends API requests to the ALB instead of `localhost`.
